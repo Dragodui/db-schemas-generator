@@ -1,10 +1,12 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
+import { MoreVertical } from 'lucide-react';
 import { useAuth } from '@/context/auth-context';
 import { api, Schema } from '@/lib/api';
+import { ExportFormat } from '@/lib/types';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -17,19 +19,13 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
-import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import ExportDialog from '@/components/export-dialog';
 
 export default function DashboardPage() {
   const router = useRouter();
@@ -38,98 +34,64 @@ export default function DashboardPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  // Export dialog state
-  const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [exportingSchema, setExportingSchema] = useState<Schema | null>(null);
-  const [exportFormat, setExportFormat] = useState<'mysql' | 'postgres' | 'mongo'>('postgres');
-  const [exportResult, setExportResult] = useState<string | null>(null);
-  const [exporting, setExporting] = useState(false);
 
-  // Delete dialog state
-  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deletingSchema, setDeletingSchema] = useState<Schema | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  // Rename dialog state
-  const [renameDialogOpen, setRenameDialogOpen] = useState(false);
   const [renamingSchema, setRenamingSchema] = useState<Schema | null>(null);
   const [newName, setNewName] = useState('');
   const [renaming, setRenaming] = useState(false);
 
   useEffect(() => {
     if (!authLoading && !isAuthenticated) {
-      router.push('/login');
+      router.replace('/login?next=/dashboard');
     }
   }, [isAuthenticated, authLoading, router]);
 
-  useEffect(() => {
-    if (isAuthenticated) {
-      loadSchemas();
-    }
-  }, [isAuthenticated]);
-
-  const loadSchemas = async () => {
+  const loadSchemas = useCallback(async () => {
     try {
       setLoading(true);
-      const data = await api.getMySchemas();
-      setSchemas(data || []);
+      setSchemas((await api.getMySchemas()) ?? []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load schemas');
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
-  const handleExport = async () => {
-    if (!exportingSchema) return;
-
-    setExporting(true);
-    try {
-      const result = await api.exportSchema(exportingSchema.id, exportFormat);
-      setExportResult(result.sql);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Export failed');
-    } finally {
-      setExporting(false);
+  useEffect(() => {
+    if (isAuthenticated) {
+      loadSchemas();
     }
-  };
+  }, [isAuthenticated, loadSchemas]);
 
-  const handleDownload = async () => {
-    if (!exportingSchema) return;
-
-    try {
-      await api.downloadExport(exportingSchema.id, exportFormat);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Download failed');
-    }
+  const replaceSchema = (updated: Schema) => {
+    setSchemas(prev => prev.map(s => (s.id === updated.id ? updated : s)));
   };
 
   const handleDelete = async () => {
     if (!deletingSchema) return;
-
     setDeleting(true);
     try {
       await api.deleteSchema(deletingSchema.id);
-      setSchemas(schemas.filter(s => s.id !== deletingSchema.id));
-      setDeleteDialogOpen(false);
+      setSchemas(prev => prev.filter(s => s.id !== deletingSchema.id));
       setDeletingSchema(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Delete failed');
+      setDeletingSchema(null);
     } finally {
       setDeleting(false);
     }
   };
 
-  const handleRename = async () => {
+  const handleRename = async (e: React.FormEvent) => {
+    e.preventDefault();
     if (!renamingSchema || !newName.trim()) return;
-
     setRenaming(true);
     try {
-      const updated = await api.updateSchema(renamingSchema.id, { name: newName.trim() });
-      setSchemas(schemas.map(s => s.id === renamingSchema.id ? updated : s));
-      setRenameDialogOpen(false);
+      replaceSchema(await api.updateSchema(renamingSchema.id, { name: newName.trim() }));
       setRenamingSchema(null);
-      setNewName('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Rename failed');
     } finally {
@@ -139,35 +101,29 @@ export default function DashboardPage() {
 
   const togglePublic = async (schema: Schema) => {
     try {
-      const updated = await api.updateSchema(schema.id, { is_public: !schema.is_public });
-      setSchemas(schemas.map(s => s.id === schema.id ? updated : s));
+      replaceSchema(await api.updateSchema(schema.id, { is_public: !schema.is_public }));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Update failed');
     }
   };
 
-  const openInEditor = (schema: Schema) => {
-    // Store schema in localStorage and redirect to editor
-    localStorage.setItem('loadSchema', JSON.stringify(schema));
-    router.push('/');
+  const generateExport = async (format: ExportFormat) => {
+    if (!exportingSchema) throw new Error('No schema selected');
+    return (await api.exportSchema(exportingSchema.id, format)).sql;
   };
 
-  const copyToClipboard = async (text: string) => {
-    await navigator.clipboard.writeText(text);
-  };
-
-  if (authLoading || loading) {
+  if (authLoading || !isAuthenticated || loading) {
     return (
       <div className="container mx-auto p-8">
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
           {[1, 2, 3].map(i => (
             <Card key={i} className="animate-pulse">
               <CardHeader>
-                <div className="h-6 bg-gray-200 dark:bg-gray-700 rounded w-3/4" />
-                <div className="h-4 bg-gray-200 dark:bg-gray-700 rounded w-1/2 mt-2" />
+                <div className="h-6 w-3/4 rounded bg-gray-200 dark:bg-gray-700" />
+                <div className="mt-2 h-4 w-1/2 rounded bg-gray-200 dark:bg-gray-700" />
               </CardHeader>
               <CardContent>
-                <div className="h-20 bg-gray-200 dark:bg-gray-700 rounded" />
+                <div className="h-20 rounded bg-gray-200 dark:bg-gray-700" />
               </CardContent>
             </Card>
           ))}
@@ -178,88 +134,74 @@ export default function DashboardPage() {
 
   return (
     <div className="container mx-auto p-8">
-      <div className="flex justify-between items-center mb-8">
+      <div className="mb-8 flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-3xl font-bold">My Schemas</h1>
-          <p className="text-muted-foreground mt-1">
-            Manage and export your database schemas
-          </p>
+          <p className="mt-1 text-muted-foreground">Manage and export your database schemas</p>
         </div>
-        <Link href="/">
-          <Button>Create New Schema</Button>
-        </Link>
+        <Button asChild>
+          <Link href="/">Create New Schema</Link>
+        </Button>
       </div>
 
       {error && (
-        <div className="bg-red-100 dark:bg-red-900/20 text-red-600 dark:text-red-400 p-4 rounded-lg mb-6">
+        <div className="mb-6 rounded-lg bg-red-100 p-4 text-red-600 dark:bg-red-900/20 dark:text-red-400">
           {error}
           <button onClick={() => setError('')} className="ml-2 underline">Dismiss</button>
         </div>
       )}
 
       {schemas.length === 0 ? (
-        <Card className="text-center py-12">
+        <Card className="py-12 text-center">
           <CardContent>
-            <p className="text-muted-foreground mb-4">You don&apos;t have any schemas yet</p>
-            <Link href="/">
-              <Button>Create Your First Schema</Button>
-            </Link>
+            <p className="mb-4 text-muted-foreground">You don&apos;t have any schemas yet</p>
+            <Button asChild>
+              <Link href="/">Create Your First Schema</Link>
+            </Button>
           </CardContent>
         </Card>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
           {schemas.map(schema => (
             <Card key={schema.id} className="flex flex-col">
               <CardHeader>
-                <div className="flex justify-between items-start">
-                  <div>
-                    <CardTitle className="text-xl">{schema.name}</CardTitle>
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <CardTitle className="truncate text-xl" title={schema.name}>
+                      <Link href={`/?schema=${schema.id}`} className="hover:underline">{schema.name}</Link>
+                    </CardTitle>
                     <CardDescription>
                       {schema.data.tables?.length || 0} tables
-                      {schema.is_public && (
-                        <span className="ml-2 text-green-600 dark:text-green-400">Public</span>
-                      )}
+                      {schema.is_public && <span className="ml-2 text-green-600 dark:text-green-400">Public</span>}
                     </CardDescription>
                   </div>
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
-                      <Button variant="ghost" size="sm">
-                        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                          <circle cx="12" cy="12" r="1" />
-                          <circle cx="12" cy="5" r="1" />
-                          <circle cx="12" cy="19" r="1" />
-                        </svg>
+                      <Button variant="ghost" size="sm" aria-label="Schema actions">
+                        <MoreVertical className="h-4 w-4" />
                       </Button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end">
-                      <DropdownMenuItem onClick={() => openInEditor(schema)}>
+                      <DropdownMenuItem onClick={() => router.push(`/?schema=${schema.id}`)}>
                         Open in Editor
                       </DropdownMenuItem>
-                      <DropdownMenuItem onClick={() => {
-                        setRenamingSchema(schema);
-                        setNewName(schema.name);
-                        setRenameDialogOpen(true);
-                      }}>
+                      <DropdownMenuItem
+                        onClick={() => {
+                          setRenamingSchema(schema);
+                          setNewName(schema.name);
+                        }}
+                      >
                         Rename
                       </DropdownMenuItem>
                       <DropdownMenuItem onClick={() => togglePublic(schema)}>
                         {schema.is_public ? 'Make Private' : 'Make Public'}
                       </DropdownMenuItem>
                       <DropdownMenuSeparator />
-                      <DropdownMenuItem onClick={() => {
-                        setExportingSchema(schema);
-                        setExportResult(null);
-                        setExportDialogOpen(true);
-                      }}>
-                        Export SQL
-                      </DropdownMenuItem>
+                      <DropdownMenuItem onClick={() => setExportingSchema(schema)}>Export SQL</DropdownMenuItem>
                       <DropdownMenuSeparator />
                       <DropdownMenuItem
                         className="text-red-600 dark:text-red-400"
-                        onClick={() => {
-                          setDeletingSchema(schema);
-                          setDeleteDialogOpen(true);
-                        }}
+                        onClick={() => setDeletingSchema(schema)}
                       >
                         Delete
                       </DropdownMenuItem>
@@ -268,79 +210,26 @@ export default function DashboardPage() {
                 </div>
               </CardHeader>
               <CardContent className="flex-1">
-                <div className="text-sm text-muted-foreground">
-                  <p>Tables: {schema.data.tables?.map(t => t.name).join(', ') || 'None'}</p>
-                </div>
+                <p className="line-clamp-3 text-sm text-muted-foreground">
+                  Tables: {schema.data.tables?.map(t => t.name).join(', ') || 'None'}
+                </p>
               </CardContent>
               <CardFooter className="text-xs text-muted-foreground">
-                Updated {new Date(schema.updated_at).toLocaleDateString()}
+                Updated {new Date(schema.updated_at).toLocaleString()}
               </CardFooter>
             </Card>
           ))}
         </div>
       )}
 
-      {/* Export Dialog */}
-      <Dialog open={exportDialogOpen} onOpenChange={setExportDialogOpen}>
-        <DialogContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>Export Schema: {exportingSchema?.name}</DialogTitle>
-            <DialogDescription>
-              Choose a format and export your schema as SQL
-            </DialogDescription>
-          </DialogHeader>
+      <ExportDialog
+        open={!!exportingSchema}
+        onOpenChange={(open) => !open && setExportingSchema(null)}
+        schemaName={exportingSchema?.name}
+        generate={generateExport}
+      />
 
-          <div className="space-y-4">
-            <div>
-              <label className="text-sm font-medium">Format</label>
-              <Select value={exportFormat} onValueChange={(v) => setExportFormat(v as typeof exportFormat)}>
-                <SelectTrigger className="mt-1">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="postgres">PostgreSQL</SelectItem>
-                  <SelectItem value="mysql">MySQL</SelectItem>
-                  <SelectItem value="mongo">MongoDB</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            {exportResult && (
-              <div className="relative">
-                <pre className="bg-gray-100 dark:bg-gray-800 p-4 rounded-lg text-sm overflow-auto max-h-80">
-                  {exportResult}
-                </pre>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="absolute top-2 right-2"
-                  onClick={() => copyToClipboard(exportResult)}
-                >
-                  Copy
-                </Button>
-              </div>
-            )}
-          </div>
-
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setExportDialogOpen(false)}>
-              Close
-            </Button>
-            {!exportResult ? (
-              <Button onClick={handleExport} disabled={exporting}>
-                {exporting ? 'Generating...' : 'Generate SQL'}
-              </Button>
-            ) : (
-              <Button onClick={handleDownload}>
-                Download File
-              </Button>
-            )}
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Delete Dialog */}
-      <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
+      <Dialog open={!!deletingSchema} onOpenChange={(open) => !open && setDeletingSchema(null)}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Delete Schema</DialogTitle>
@@ -349,9 +238,7 @@ export default function DashboardPage() {
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setDeleteDialogOpen(false)}>
-              Cancel
-            </Button>
+            <Button variant="outline" onClick={() => setDeletingSchema(null)}>Cancel</Button>
             <Button variant="destructive" onClick={handleDelete} disabled={deleting}>
               {deleting ? 'Deleting...' : 'Delete'}
             </Button>
@@ -359,29 +246,31 @@ export default function DashboardPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Rename Dialog */}
-      <Dialog open={renameDialogOpen} onOpenChange={setRenameDialogOpen}>
+      <Dialog open={!!renamingSchema} onOpenChange={(open) => !open && setRenamingSchema(null)}>
         <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Rename Schema</DialogTitle>
-          </DialogHeader>
-          <div>
-            <label className="text-sm font-medium">New Name</label>
-            <Input
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              className="mt-1"
-              placeholder="Enter new name"
-            />
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setRenameDialogOpen(false)}>
-              Cancel
-            </Button>
-            <Button onClick={handleRename} disabled={renaming || !newName.trim()}>
-              {renaming ? 'Renaming...' : 'Rename'}
-            </Button>
-          </DialogFooter>
+          <form onSubmit={handleRename} className="space-y-4">
+            <DialogHeader>
+              <DialogTitle>Rename Schema</DialogTitle>
+            </DialogHeader>
+            <div>
+              <label htmlFor="rename" className="text-sm font-medium">New Name</label>
+              <Input
+                id="rename"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                className="mt-1"
+                placeholder="Enter new name"
+                maxLength={128}
+                autoFocus
+              />
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setRenamingSchema(null)}>Cancel</Button>
+              <Button type="submit" disabled={renaming || !newName.trim()}>
+                {renaming ? 'Renaming...' : 'Rename'}
+              </Button>
+            </DialogFooter>
+          </form>
         </DialogContent>
       </Dialog>
     </div>

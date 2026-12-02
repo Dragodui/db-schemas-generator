@@ -1,15 +1,13 @@
 package handler
 
 import (
-	"encoding/json"
+	"mime"
 	"net/http"
-	"strconv"
+	"regexp"
 
 	"github.com/Dragodui/db-schemas-generator/internal/exporter"
-	"github.com/Dragodui/db-schemas-generator/internal/middleware"
 	"github.com/Dragodui/db-schemas-generator/internal/model"
 	"github.com/Dragodui/db-schemas-generator/internal/repository"
-	"github.com/go-chi/chi/v5"
 )
 
 type ExportHandler struct {
@@ -30,113 +28,79 @@ type ExportResponse struct {
 	Format string `json:"format"`
 }
 
-// ExportSchema exports a saved schema by ID
-func (h *ExportHandler) ExportSchema(w http.ResponseWriter, r *http.Request) {
-	idStr := chi.URLParam(r, "id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, `{"error":"invalid schema id"}`, http.StatusBadRequest)
-		return
-	}
-
+func formatParam(r *http.Request) string {
 	format := r.URL.Query().Get("format")
 	if format == "" {
-		format = "postgres"
+		format = string(exporter.FormatPostgres)
 	}
-
-	schema, err := h.schemaRepo.FindByID(id)
-	if err != nil {
-		http.Error(w, `{"error":"failed to fetch schema"}`, http.StatusInternalServerError)
-		return
-	}
-	if schema == nil {
-		http.Error(w, `{"error":"schema not found"}`, http.StatusNotFound)
-		return
-	}
-
-	// Check access
-	userID, hasUser := middleware.GetUserID(r.Context())
-	if !schema.IsPublic && (!hasUser || schema.UserID != userID) {
-		http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
-		return
-	}
-
-	sql, err := exporter.Export(schema.Data, exporter.ExportFormat(format))
-	if err != nil {
-		http.Error(w, `{"error":"`+err.Error()+`"}`, http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(ExportResponse{SQL: sql, Format: format})
+	return format
 }
 
-// ExportDirect exports schema data directly without saving
+// ExportSchema exports a saved schema by ID.
+func (h *ExportHandler) ExportSchema(w http.ResponseWriter, r *http.Request) {
+	schema, _, ok := loadSchema(h.schemaRepo, w, r)
+	if !ok {
+		return
+	}
+
+	format := formatParam(r)
+	sql, err := exporter.Export(schema.Data, exporter.ExportFormat(format))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, ExportResponse{SQL: sql, Format: format})
+}
+
+// ExportDirect exports schema data directly without saving.
 func (h *ExportHandler) ExportDirect(w http.ResponseWriter, r *http.Request) {
 	var req ExportRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 
 	if req.Format == "" {
-		req.Format = "postgres"
+		req.Format = string(exporter.FormatPostgres)
 	}
 
 	sql, err := exporter.Export(req.Data, exporter.ExportFormat(req.Format))
 	if err != nil {
-		http.Error(w, `{"error":"`+err.Error()+`"}`, http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(ExportResponse{SQL: sql, Format: req.Format})
+	writeJSON(w, http.StatusOK, ExportResponse{SQL: sql, Format: req.Format})
 }
 
-// DownloadExport returns SQL as downloadable file
+var unsafeFilenameChars = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+
+// DownloadExport returns the export as a downloadable file.
 func (h *ExportHandler) DownloadExport(w http.ResponseWriter, r *http.Request) {
-	idStr := chi.URLParam(r, "id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, `{"error":"invalid schema id"}`, http.StatusBadRequest)
+	schema, _, ok := loadSchema(h.schemaRepo, w, r)
+	if !ok {
 		return
 	}
 
-	format := r.URL.Query().Get("format")
-	if format == "" {
-		format = "postgres"
-	}
-
-	schema, err := h.schemaRepo.FindByID(id)
-	if err != nil {
-		http.Error(w, `{"error":"failed to fetch schema"}`, http.StatusInternalServerError)
-		return
-	}
-	if schema == nil {
-		http.Error(w, `{"error":"schema not found"}`, http.StatusNotFound)
-		return
-	}
-
-	// Check access
-	userID, hasUser := middleware.GetUserID(r.Context())
-	if !schema.IsPublic && (!hasUser || schema.UserID != userID) {
-		http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
-		return
-	}
-
+	format := formatParam(r)
 	sql, err := exporter.Export(schema.Data, exporter.ExportFormat(format))
 	if err != nil {
-		http.Error(w, `{"error":"`+err.Error()+`"}`, http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
 	ext := "sql"
-	if format == "mongo" {
+	if format == string(exporter.FormatMongo) {
 		ext = "js"
 	}
 
-	filename := schema.Name + "_" + format + "." + ext
+	base := unsafeFilenameChars.ReplaceAllString(schema.Name, "_")
+	if base == "" || base == "_" {
+		base = "schema"
+	}
+	filename := base + "_" + format + "." + ext
+
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", "attachment; filename=\""+filename+"\"")
-	w.Write([]byte(sql))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
+	_, _ = w.Write([]byte(sql))
 }

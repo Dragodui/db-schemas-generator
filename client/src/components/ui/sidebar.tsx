@@ -187,7 +187,7 @@ function Sidebar({
           data-sidebar="sidebar"
           data-slot="sidebar"
           data-mobile="true"
-          className="bg-sidebar text-sidebar-foreground w-[400px] p-0 [&>button]:hidden"
+          className="bg-sidebar text-sidebar-foreground w-[min(400px,90vw)] p-0 [&>button]:hidden"
           style={
             {
               "--sidebar-width": SIDEBAR_WIDTH_MOBILE,
@@ -229,10 +229,10 @@ function Sidebar({
       <div
         data-slot="sidebar-container"
         className={cn(
-          "fixed inset-y-0 z-10 hidden h-svh w-[400px] transition-[left,right,width] duration-200 ease-linear md:flex",
+          "fixed top-14 bottom-0 z-10 hidden h-[calc(100svh-3.5rem)] w-[400px] transition-[left,right,width] duration-200 ease-linear md:flex",
           side === "left"
-            ? "left-0 group-data-[collapsible=offcanvas]:left-[calc(var[400px]*-1)]"
-            : "right-0 group-data-[collapsible=offcanvas]:right-[calc(var[400px]*-1)]",
+            ? "left-0 group-data-[collapsible=offcanvas]:left-[-400px]"
+            : "right-0 group-data-[collapsible=offcanvas]:right-[-400px]",
           // Adjust the padding for floating and inset variants.
           variant === "floating" || variant === "inset"
             ? "p-2 group-data-[collapsible=icon]:w-[calc(var(--sidebar-width-icon)+(--spacing(4))+2px)]"
