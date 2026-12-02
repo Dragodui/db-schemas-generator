@@ -1,319 +1,242 @@
-"use client"
+'use client';
 
 import React, { useState } from 'react';
-import { JSONSchema, Table, Column } from '@/lib/types';
+import { Database, Plus, Sparkles, Table as TableIcon } from 'lucide-react';
+import { Column, JSONSchema, Table, TABLE_COLORS, TypeDialect } from '@/lib/types';
+import * as ops from '@/lib/schema-ops';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { TableEditor } from './table-editor';
 import {
-    Dialog,
-    DialogContent,
-    DialogDescription,
-    DialogFooter,
-    DialogHeader,
-    DialogTitle,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
 } from '@/components/ui/dialog';
-import {
-    Select,
-    SelectContent,
-    SelectItem,
-    SelectTrigger,
-    SelectValue,
-} from '@/components/ui/select';
-import {
-    Plus,
-    Database,
-    Sparkles,
-    FileJson,
-    Table as TableIcon,
-} from 'lucide-react';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { TableEditor } from './table-editor';
 
 interface SchemaBuilderProps {
-    schema: JSONSchema | null;
-    onSchemaChange: (schema: JSONSchema) => void;
+  schema: JSONSchema | null;
+  onSchemaChange: (schema: JSONSchema) => void;
 }
 
-const TEMPLATES = {
-    empty: {
-        name: 'Empty Table',
-        columns: [],
-    },
-    basic: {
-        name: 'Basic Table',
-        columns: [
-            { name: 'id', type: 'INTEGER', primaryKey: true, notNull: true, autoIncrement: true },
-            { name: 'created_at', type: 'TIMESTAMP', notNull: true, default: 'CURRENT_TIMESTAMP' },
-            { name: 'updated_at', type: 'TIMESTAMP', notNull: true, default: 'CURRENT_TIMESTAMP' },
-        ] as Column[],
-    },
-    user: {
-        name: 'users',
-        columns: [
-            { name: 'id', type: 'INTEGER', primaryKey: true, notNull: true, autoIncrement: true },
-            { name: 'email', type: 'VARCHAR', notNull: true, unique: true },
-            { name: 'password', type: 'VARCHAR', notNull: true },
-            { name: 'name', type: 'VARCHAR', notNull: true },
-            { name: 'created_at', type: 'TIMESTAMP', notNull: true, default: 'CURRENT_TIMESTAMP' },
-        ] as Column[],
-    },
-    posts: {
-        name: 'posts',
-        columns: [
-            { name: 'id', type: 'INTEGER', primaryKey: true, notNull: true, autoIncrement: true },
-            { name: 'user_id', type: 'INTEGER', notNull: true },
-            { name: 'title', type: 'VARCHAR', notNull: true },
-            { name: 'content', type: 'TEXT' },
-            { name: 'published', type: 'BOOLEAN', default: 'false' },
-            { name: 'created_at', type: 'TIMESTAMP', notNull: true, default: 'CURRENT_TIMESTAMP' },
-        ] as Column[],
-    },
+type TemplateKey = 'basic' | 'empty' | 'users' | 'posts';
+
+const TEMPLATES: Record<TemplateKey, { label: string; name: string; columns: (d: TypeDialect) => Column[] }> = {
+  basic: {
+    label: 'Basic (id + timestamps)',
+    name: 'table',
+    columns: (d) => [
+      { name: 'id', type: d === 'mysql' ? 'INT' : 'INTEGER', primaryKey: true, notNull: true, autoIncrement: true },
+      { name: 'created_at', type: 'TIMESTAMP', notNull: true, default: 'CURRENT_TIMESTAMP' },
+      { name: 'updated_at', type: 'TIMESTAMP', notNull: true, default: 'CURRENT_TIMESTAMP' },
+    ],
+  },
+  empty: {
+    label: 'Only id',
+    name: 'table',
+    columns: (d) => [
+      { name: 'id', type: d === 'mysql' ? 'INT' : 'INTEGER', primaryKey: true, notNull: true, autoIncrement: true },
+    ],
+  },
+  users: {
+    label: 'Users',
+    name: 'users',
+    columns: (d) => [
+      { name: 'id', type: d === 'mysql' ? 'INT' : 'INTEGER', primaryKey: true, notNull: true, autoIncrement: true },
+      { name: 'email', type: 'VARCHAR', length: 255, notNull: true, unique: true },
+      { name: 'password_hash', type: 'VARCHAR', length: 255, notNull: true },
+      { name: 'name', type: 'VARCHAR', length: 100, notNull: true },
+      { name: 'created_at', type: 'TIMESTAMP', notNull: true, default: 'CURRENT_TIMESTAMP' },
+    ],
+  },
+  posts: {
+    label: 'Posts',
+    name: 'posts',
+    columns: (d) => [
+      { name: 'id', type: d === 'mysql' ? 'INT' : 'INTEGER', primaryKey: true, notNull: true, autoIncrement: true },
+      { name: 'user_id', type: d === 'mysql' ? 'INT' : 'INTEGER', notNull: true },
+      { name: 'title', type: 'VARCHAR', length: 200, notNull: true },
+      { name: 'content', type: 'TEXT' },
+      { name: 'published', type: 'BOOLEAN', notNull: true, default: false },
+      { name: 'created_at', type: 'TIMESTAMP', notNull: true, default: 'CURRENT_TIMESTAMP' },
+    ],
+  },
 };
 
-export const SchemaBuilder: React.FC<SchemaBuilderProps> = ({
-    schema,
-    onSchemaChange,
-}) => {
-    const [addTableDialogOpen, setAddTableDialogOpen] = useState(false);
-    const [newTableName, setNewTableName] = useState('');
-    const [selectedTemplate, setSelectedTemplate] = useState<keyof typeof TEMPLATES>('basic');
-    const [selectedEngine, setSelectedEngine] = useState<'mysql' | 'postgresql'>('postgresql');
+function makeTable(schema: JSONSchema | null, key: TemplateKey, dialect: TypeDialect, name?: string): Table {
+  const template = TEMPLATES[key];
+  const count = schema?.tables.length ?? 0;
+  const table: Table = {
+    name: name?.trim() || ops.uniqueTableName(schema, template.name === 'table' ? `table_${count + 1}` : template.name),
+    columns: template.columns(dialect),
+    foreignKeys: [],
+    engine: dialect,
+    color: TABLE_COLORS[count % TABLE_COLORS.length].value,
+  };
+  // Link the posts template to an existing users table.
+  if (key === 'posts' && schema?.tables.some(t => t.name === 'users' && t.columns.some(c => c.name === 'id'))) {
+    table.foreignKeys = [{ column: 'user_id', references: { table: 'users', column: 'id' }, relationType: 'n:1', onDelete: 'CASCADE' }];
+  }
+  return table;
+}
 
-    const tables = schema?.tables || [];
+export const SchemaBuilder: React.FC<SchemaBuilderProps> = ({ schema, onSchemaChange }) => {
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [newTableName, setNewTableName] = useState('');
+  const [template, setTemplate] = useState<TemplateKey>('basic');
+  const [dialect, setDialect] = useState<TypeDialect>('postgresql');
 
-    const initializeSchema = () => {
-        if (!schema) {
-            onSchemaChange({ tables: [] });
-        }
-    };
+  const tables = schema?.tables ?? [];
+  const current: JSONSchema = schema ?? { tables: [] };
+  const nameTaken = !!newTableName.trim() && tables.some(t => t.name === newTableName.trim());
 
-    const addTable = () => {
-        initializeSchema();
-        const template = TEMPLATES[selectedTemplate];
-        const newTable: Table = {
-            name: newTableName || template.name,
-            columns: [...template.columns],
-            foreignKeys: [],
-            engine: selectedEngine,
-        };
+  const addTable = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (nameTaken) return;
+    onSchemaChange(ops.addTable(schema, makeTable(schema, template, dialect, newTableName)));
+    setDialogOpen(false);
+    setNewTableName('');
+  };
 
-        const currentTables = schema?.tables || [];
-        onSchemaChange({ tables: [...currentTables, newTable] });
-        setAddTableDialogOpen(false);
-        setNewTableName('');
-    };
+  const nameCounts = new Map<string, number>();
+  tables.forEach(t => nameCounts.set(t.name, (nameCounts.get(t.name) ?? 0) + 1));
 
-    const updateTable = (index: number, table: Table) => {
-        const newTables = [...tables];
-        newTables[index] = table;
-        onSchemaChange({ tables: newTables });
-    };
-
-    const deleteTable = (index: number) => {
-        onSchemaChange({ tables: tables.filter((_, i) => i !== index) });
-    };
-
-    const addQuickTable = (templateKey: keyof typeof TEMPLATES) => {
-        initializeSchema();
-        const template = TEMPLATES[templateKey];
-        const newTable: Table = {
-            name: template.name,
-            columns: [...template.columns],
-            foreignKeys: [],
-            engine: selectedEngine,
-        };
-
-        const currentTables = schema?.tables || [];
-        onSchemaChange({ tables: [...currentTables, newTable] });
-    };
-
-    const exportToJson = () => {
-        if (!schema) return;
-        const json = JSON.stringify(schema, null, 2);
-        navigator.clipboard.writeText(json);
-    };
-
-    return (
-        <div className="h-full flex flex-col">
-            {/* Header */}
-            <div className="p-4 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60">
-                <div className="flex items-center justify-between mb-4">
-                    <div className="flex items-center gap-2">
-                        <Database className="h-5 w-5 text-primary" />
-                        <h2 className="text-lg font-semibold">Schema Builder</h2>
-                        {tables.length > 0 && (
-                            <span className="text-sm text-muted-foreground">
-                                ({tables.length} {tables.length === 1 ? 'table' : 'tables'})
-                            </span>
-                        )}
-                    </div>
-                    <div className="flex items-center gap-2">
-                        {schema && tables.length > 0 && (
-                            <Button variant="outline" size="sm" onClick={exportToJson}>
-                                <FileJson className="h-4 w-4 mr-1" />
-                                Copy JSON
-                            </Button>
-                        )}
-                        <Button onClick={() => setAddTableDialogOpen(true)}>
-                            <Plus className="h-4 w-4 mr-1" />
-                            Add Table
-                        </Button>
-                    </div>
-                </div>
-
-                {/* Quick Templates */}
-                {tables.length === 0 && (
-                    <div className="flex items-center gap-2">
-                        <span className="text-sm text-muted-foreground">Quick start:</span>
-                        <Button
-                            variant="outline"
-                            size="sm"
-                            onClick={() => addQuickTable('user')}
-                            className="h-7"
-                        >
-                            <Sparkles className="h-3 w-3 mr-1" />
-                            Users Table
-                        </Button>
-                        <Button
-                            variant="outline"
-                            size="sm"
-                            onClick={() => addQuickTable('posts')}
-                            className="h-7"
-                        >
-                            <Sparkles className="h-3 w-3 mr-1" />
-                            Posts Table
-                        </Button>
-                    </div>
-                )}
-            </div>
-
-            {/* Content */}
-            <div className="flex-1 overflow-auto p-4">
-                {tables.length === 0 ? (
-                    <div className="flex flex-col items-center justify-center h-full text-center">
-                        <div className="w-16 h-16 rounded-full bg-muted flex items-center justify-center mb-4">
-                            <TableIcon className="h-8 w-8 text-muted-foreground" />
-                        </div>
-                        <h3 className="text-lg font-medium mb-2">No tables yet</h3>
-                        <p className="text-muted-foreground text-sm mb-4 max-w-md">
-                            Start building your database schema by adding tables.
-                            Use templates to quickly add common table structures.
-                        </p>
-                        <Button onClick={() => setAddTableDialogOpen(true)}>
-                            <Plus className="h-4 w-4 mr-1" />
-                            Create Your First Table
-                        </Button>
-                    </div>
-                ) : (
-                    <div className="space-y-4 max-w-4xl mx-auto">
-                        {tables.map((table, index) => (
-                            <TableEditor
-                                key={`${table.name}-${index}`}
-                                table={table}
-                                tableIndex={index}
-                                allTables={tables}
-                                onUpdate={updateTable}
-                                onDelete={deleteTable}
-                            />
-                        ))}
-                    </div>
-                )}
-            </div>
-
-            {/* Add Table Dialog */}
-            <Dialog open={addTableDialogOpen} onOpenChange={setAddTableDialogOpen}>
-                <DialogContent>
-                    <DialogHeader>
-                        <DialogTitle>Add New Table</DialogTitle>
-                        <DialogDescription>
-                            Create a new table for your database schema
-                        </DialogDescription>
-                    </DialogHeader>
-
-                    <div className="space-y-4">
-                        <div>
-                            <label className="text-sm font-medium mb-1.5 block">Table Name</label>
-                            <Input
-                                value={newTableName}
-                                onChange={(e) => setNewTableName(e.target.value)}
-                                placeholder="Enter table name (or use template default)"
-                                className="font-mono"
-                            />
-                        </div>
-
-                        <div>
-                            <label className="text-sm font-medium mb-1.5 block">Template</label>
-                            <Select
-                                value={selectedTemplate}
-                                onValueChange={(v) => setSelectedTemplate(v as keyof typeof TEMPLATES)}
-                            >
-                                <SelectTrigger>
-                                    <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                    <SelectItem value="empty">
-                                        Empty Table (no columns)
-                                    </SelectItem>
-                                    <SelectItem value="basic">
-                                        Basic (id + timestamps)
-                                    </SelectItem>
-                                    <SelectItem value="user">
-                                        Users Table (auth ready)
-                                    </SelectItem>
-                                    <SelectItem value="posts">
-                                        Posts Table (blog ready)
-                                    </SelectItem>
-                                </SelectContent>
-                            </Select>
-                        </div>
-
-                        <div>
-                            <label className="text-sm font-medium mb-1.5 block">Database Engine</label>
-                            <Select
-                                value={selectedEngine}
-                                onValueChange={(v) => setSelectedEngine(v as 'mysql' | 'postgresql')}
-                            >
-                                <SelectTrigger>
-                                    <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                    <SelectItem value="postgresql">PostgreSQL</SelectItem>
-                                    <SelectItem value="mysql">MySQL</SelectItem>
-                                </SelectContent>
-                            </Select>
-                        </div>
-
-                        {selectedTemplate !== 'empty' && (
-                            <div className="bg-muted/50 rounded-lg p-3">
-                                <p className="text-xs font-medium text-muted-foreground mb-2">
-                                    Template Preview:
-                                </p>
-                                <div className="text-xs font-mono space-y-1">
-                                    {TEMPLATES[selectedTemplate].columns.map((col, i) => (
-                                        <div key={i} className="flex items-center gap-2">
-                                            <span className="text-primary">{col.name}</span>
-                                            <span className="text-muted-foreground">{col.type}</span>
-                                            {col.primaryKey && <span className="text-amber-600 text-[10px]">PK</span>}
-                                            {col.notNull && <span className="text-blue-600 text-[10px]">NOT NULL</span>}
-                                        </div>
-                                    ))}
-                                </div>
-                            </div>
-                        )}
-                    </div>
-
-                    <DialogFooter>
-                        <Button variant="outline" onClick={() => setAddTableDialogOpen(false)}>
-                            Cancel
-                        </Button>
-                        <Button onClick={addTable}>
-                            <Plus className="h-4 w-4 mr-1" />
-                            Add Table
-                        </Button>
-                    </DialogFooter>
-                </DialogContent>
-            </Dialog>
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex items-center justify-between gap-2 border-b p-3">
+        <div className="flex items-center gap-2">
+          <Database className="h-4 w-4 text-primary" />
+          <span className="text-sm font-semibold">Tables</span>
+          <span className="text-xs text-muted-foreground">({tables.length})</span>
         </div>
-    );
+        <Button size="sm" className="h-8" onClick={() => setDialogOpen(true)}>
+          <Plus className="mr-1 h-4 w-4" />
+          Add table
+        </Button>
+      </div>
+
+      <div className="flex-1 space-y-2 overflow-auto p-3">
+        {tables.length === 0 ? (
+          <div className="flex flex-col items-center justify-center py-10 text-center">
+            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-muted">
+              <TableIcon className="h-6 w-6 text-muted-foreground" />
+            </div>
+            <h3 className="mb-1 font-medium">No tables yet</h3>
+            <p className="mb-4 max-w-xs text-sm text-muted-foreground">
+              Add tables here, then connect columns on the diagram to create relations.
+            </p>
+            <div className="flex flex-wrap justify-center gap-2">
+              <Button onClick={() => setDialogOpen(true)}>
+                <Plus className="mr-1 h-4 w-4" />
+                Add table
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  let s = ops.addTable(schema, makeTable(schema, 'users', dialect));
+                  s = ops.addTable(s, makeTable(s, 'posts', dialect));
+                  onSchemaChange(s);
+                }}
+              >
+                <Sparkles className="mr-1 h-4 w-4" />
+                users + posts
+              </Button>
+            </div>
+          </div>
+        ) : (
+          tables.map((table, index) => (
+            <TableEditor
+              key={index}
+              table={table}
+              tableIndex={index}
+              allTables={tables}
+              duplicateName={(nameCounts.get(table.name) ?? 0) > 1}
+              defaultOpen={index === tables.length - 1}
+              onUpdate={(i, t) => onSchemaChange(ops.updateTable(current, i, t))}
+              onRename={(i, name) => onSchemaChange(ops.renameTable(current, i, name))}
+              onUpdateColumn={(ti, ci, c) => onSchemaChange(ops.updateColumn(current, ti, ci, c))}
+              onDeleteColumn={(ti, ci) => onSchemaChange(ops.deleteColumn(current, ti, ci))}
+              onDelete={(i) => onSchemaChange(ops.deleteTable(current, i))}
+            />
+          ))
+        )}
+      </div>
+
+      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+        <DialogContent>
+          <form onSubmit={addTable} className="space-y-4">
+            <DialogHeader>
+              <DialogTitle>Add table</DialogTitle>
+              <DialogDescription>Start from a template and edit the columns afterwards.</DialogDescription>
+            </DialogHeader>
+
+            <div>
+              <label className="mb-1.5 block text-sm font-medium" htmlFor="new-table-name">Table name</label>
+              <Input
+                id="new-table-name"
+                value={newTableName}
+                onChange={(e) => setNewTableName(e.target.value)}
+                placeholder={makeTable(schema, template, dialect).name}
+                className="font-mono"
+                autoFocus
+                aria-invalid={nameTaken}
+              />
+              {nameTaken && <p className="mt-1 text-xs text-red-500">A table with this name already exists</p>}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1.5 block text-sm font-medium">Template</label>
+                <Select value={template} onValueChange={(v) => setTemplate(v as TemplateKey)}>
+                  <SelectTrigger className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {(Object.keys(TEMPLATES) as TemplateKey[]).map(k => (
+                      <SelectItem key={k} value={k}>{TEMPLATES[k].label}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div>
+                <label className="mb-1.5 block text-sm font-medium">Column types</label>
+                <Select value={dialect} onValueChange={(v) => setDialect(v as TypeDialect)}>
+                  <SelectTrigger className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="postgresql">PostgreSQL</SelectItem>
+                    <SelectItem value="mysql">MySQL</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            <div className="rounded-lg bg-muted/50 p-3 font-mono text-xs">
+              {TEMPLATES[template].columns(dialect).map((col) => (
+                <div key={col.name} className="flex gap-2">
+                  <span className="text-primary">{col.name}</span>
+                  <span className="text-muted-foreground">{col.type}</span>
+                  {col.primaryKey && <span className="text-amber-600">PK</span>}
+                </div>
+              ))}
+            </div>
+
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setDialogOpen(false)}>Cancel</Button>
+              <Button type="submit" disabled={nameTaken}>
+                <Plus className="mr-1 h-4 w-4" />
+                Add table
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
 };
 
 export default SchemaBuilder;

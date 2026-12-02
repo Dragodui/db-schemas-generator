@@ -1,8 +1,8 @@
 package handler
 
 import (
-	"encoding/json"
-	"fmt"
+	"errors"
+	"log"
 	"net/http"
 	"time"
 
@@ -12,6 +12,8 @@ import (
 	"github.com/Dragodui/db-schemas-generator/internal/service"
 	"github.com/golang-jwt/jwt/v5"
 )
+
+const tokenTTL = 7 * 24 * time.Hour
 
 type AuthHandler struct {
 	authSvc service.AuthService
@@ -43,136 +45,130 @@ type ResendVerificationRequest struct {
 }
 
 type AuthResponse struct {
-	Token string      `json:"token"`
+	Token string      `json:"token,omitempty"`
 	User  *model.User `json:"user"`
+	// VerificationRequired is true when the account must confirm its email
+	// before it can sign in; no token is issued in that case.
+	VerificationRequired bool `json:"verification_required,omitempty"`
+}
+
+// writeAuthError maps service errors to HTTP responses.
+func writeAuthError(w http.ResponseWriter, err error) {
+	var vErr *service.ValidationError
+	switch {
+	case errors.As(err, &vErr):
+		writeError(w, http.StatusBadRequest, vErr.Msg)
+	case errors.Is(err, service.ErrEmailTaken):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, service.ErrInvalidCredentials):
+		writeError(w, http.StatusUnauthorized, err.Error())
+	case errors.Is(err, service.ErrEmailNotVerified):
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error(), "code": "email_not_verified"})
+	case errors.Is(err, service.ErrAlreadyVerified), errors.Is(err, service.ErrInvalidToken):
+		writeError(w, http.StatusBadRequest, err.Error())
+	default:
+		log.Printf("auth error: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+	}
 }
 
 func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	var req RegisterRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 
-	if req.Name == "" || req.Email == "" || req.Password == "" {
-		http.Error(w, `{"error":"name, email, and password are required"}`, http.StatusBadRequest)
-		return
-	}
-
-	if err := h.authSvc.Register(req.Email, req.Password, req.Name, h.cfg.ClientURL); err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusBadRequest)
-		return
-	}
-
-	user, err := h.userSvc.FindByEmail(req.Email)
+	user, err := h.authSvc.Register(req.Email, req.Password, req.Name, h.cfg.ClientURL())
 	if err != nil {
-		http.Error(w, `{"error":"internal server error"}`, http.StatusInternalServerError)
+		writeAuthError(w, err)
 		return
 	}
 
-	if user == nil {
-		http.Error(w, `{"error":"user not found"}`, http.StatusNotFound)
+	if !user.EmailVerified {
+		writeJSON(w, http.StatusCreated, AuthResponse{User: user, VerificationRequired: true})
 		return
 	}
 
 	token, err := h.generateToken(user.ID)
 	if err != nil {
-		http.Error(w, `{"error":"internal server error"}`, http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(AuthResponse{Token: token, User: user})
+	writeJSON(w, http.StatusCreated, AuthResponse{Token: token, User: user})
 }
 
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	var req LoginRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
-		return
-	}
-
-	if req.Email == "" || req.Password == "" {
-		http.Error(w, `{"error":"email and password are required"}`, http.StatusBadRequest)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 
 	user, err := h.authSvc.Login(req.Email, req.Password)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusUnauthorized)
+		writeAuthError(w, err)
 		return
 	}
 
 	token, err := h.generateToken(user.ID)
 	if err != nil {
-		http.Error(w, `{"error":"internal server error"}`, http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(AuthResponse{Token: token, User: user})
+	writeJSON(w, http.StatusOK, AuthResponse{Token: token, User: user})
 }
 
 func (h *AuthHandler) ResendVerification(w http.ResponseWriter, r *http.Request) {
 	var req ResendVerificationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 
-	if req.Email == "" {
-		http.Error(w, `{"error":"email is required"}`, http.StatusBadRequest)
+	if err := h.authSvc.ResendVerification(req.Email, h.cfg.ClientURL()); err != nil {
+		writeAuthError(w, err)
 		return
 	}
 
-	if err := h.authSvc.ResendVerification(req.Email, h.cfg.ClientURL); err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusBadRequest)
+	writeJSON(w, http.StatusOK, map[string]string{"message": "if the account exists, a verification email was sent"})
+}
+
+func (h *AuthHandler) VerifyEmail(w http.ResponseWriter, r *http.Request) {
+	if err := h.authSvc.VerifyEmail(r.URL.Query().Get("token")); err != nil {
+		writeAuthError(w, err)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte(`{"message":"verification email sent"}`))
+	writeJSON(w, http.StatusOK, map[string]string{"message": "email verified successfully"})
 }
 
 func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 	userID, ok := middleware.GetUserID(r.Context())
 	if !ok {
-		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
 	user, err := h.userSvc.FindByID(userID)
-	if err != nil || user == nil {
-		http.Error(w, `{"error":"user not found"}`, http.StatusNotFound)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to fetch user")
+		return
+	}
+	if user == nil {
+		// Token is valid but the user no longer exists.
+		writeError(w, http.StatusUnauthorized, "user not found")
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(user)
-}
-
-func (h *AuthHandler) VerifyEmail(w http.ResponseWriter, r *http.Request) {
-	token := r.URL.Query().Get("token")
-	if token == "" {
-		http.Error(w, `{"error":"token is required"}`, http.StatusBadRequest)
-		return
-	}
-
-	if err := h.authSvc.VerifyEmail(token); err != nil {
-		http.Error(w, `{"error":"invalid or expired token"}`, http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte(`{"message":"email verified successfully"}`))
+	writeJSON(w, http.StatusOK, user)
 }
 
 func (h *AuthHandler) generateToken(userID int) (string, error) {
+	now := time.Now()
 	claims := jwt.MapClaims{
 		"user_id": userID,
-		"exp":     time.Now().Add(24 * 7 * time.Hour).Unix(),
-		"iat":     time.Now().Unix(),
+		"exp":     now.Add(tokenTTL).Unix(),
+		"iat":     now.Unix(),
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)

@@ -1,7 +1,11 @@
 package exporter
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/Dragodui/db-schemas-generator/internal/model"
@@ -15,189 +19,456 @@ const (
 	FormatMongo    ExportFormat = "mongo"
 )
 
+const (
+	maxTables  = 500
+	maxColumns = 1000
+)
+
+var referentialActions = map[string]bool{
+	"CASCADE":     true,
+	"SET NULL":    true,
+	"SET DEFAULT": true,
+	"RESTRICT":    true,
+	"NO ACTION":   true,
+}
+
+var mysqlEngines = map[string]string{
+	"INNODB":  "InnoDB",
+	"MYISAM":  "MyISAM",
+	"MEMORY":  "MEMORY",
+	"ARCHIVE": "ARCHIVE",
+	"CSV":     "CSV",
+	"ARIA":    "Aria",
+}
+
+// CheckLimits performs the light checks applied when a (possibly unfinished)
+// schema is saved: only size limits. Full validation happens on export.
+func CheckLimits(schema model.SchemaData) error {
+	if len(schema.Tables) > maxTables {
+		return fmt.Errorf("schema has too many tables (max %d)", maxTables)
+	}
+	for _, table := range schema.Tables {
+		if len(table.Columns) > maxColumns {
+			return fmt.Errorf("table %q has too many columns (max %d)", table.Name, maxColumns)
+		}
+	}
+	return nil
+}
+
+// Validate checks that schema data is structurally sound: names are present
+// and unique, types parse, and foreign keys point at existing columns.
+func Validate(schema model.SchemaData) error {
+	if len(schema.Tables) == 0 {
+		return errors.New("schema must contain at least one table")
+	}
+	if len(schema.Tables) > maxTables {
+		return fmt.Errorf("schema has too many tables (max %d)", maxTables)
+	}
+
+	columnsByTable := make(map[string]map[string]bool, len(schema.Tables))
+	for i, table := range schema.Tables {
+		if strings.TrimSpace(table.Name) == "" {
+			return fmt.Errorf("table #%d has no name", i+1)
+		}
+		if _, dup := columnsByTable[table.Name]; dup {
+			return fmt.Errorf("duplicate table name %q", table.Name)
+		}
+		if len(table.Columns) == 0 {
+			return fmt.Errorf("table %q has no columns", table.Name)
+		}
+		if len(table.Columns) > maxColumns {
+			return fmt.Errorf("table %q has too many columns (max %d)", table.Name, maxColumns)
+		}
+
+		cols := make(map[string]bool, len(table.Columns))
+		for j, col := range table.Columns {
+			if strings.TrimSpace(col.Name) == "" {
+				return fmt.Errorf("table %q: column #%d has no name", table.Name, j+1)
+			}
+			if cols[col.Name] {
+				return fmt.Errorf("table %q: duplicate column %q", table.Name, col.Name)
+			}
+			cols[col.Name] = true
+
+			t, err := parseType(col)
+			if err != nil {
+				return fmt.Errorf("table %q: %w", table.Name, err)
+			}
+			if (t.Base == "ENUM" || t.Base == "SET") && len(col.EnumValues) == 0 {
+				return fmt.Errorf("table %q: column %q of type %s needs enumValues", table.Name, col.Name, t.Base)
+			}
+			if col.AutoIncrement && !t.isInteger() {
+				return fmt.Errorf("table %q: column %q: autoIncrement is only allowed on integer types", table.Name, col.Name)
+			}
+		}
+		columnsByTable[table.Name] = cols
+	}
+
+	for _, table := range schema.Tables {
+		for _, fk := range table.ForeignKeys {
+			if !columnsByTable[table.Name][fk.Column] {
+				return fmt.Errorf("table %q: foreign key column %q does not exist", table.Name, fk.Column)
+			}
+			refCols, ok := columnsByTable[fk.References.Table]
+			if !ok {
+				return fmt.Errorf("table %q: foreign key references unknown table %q", table.Name, fk.References.Table)
+			}
+			if !refCols[fk.References.Column] {
+				return fmt.Errorf("table %q: foreign key references unknown column %q.%q", table.Name, fk.References.Table, fk.References.Column)
+			}
+			for _, action := range []string{fk.OnDelete, fk.OnUpdate} {
+				if action != "" && !referentialActions[normalizeAction(action)] {
+					return fmt.Errorf("table %q: invalid referential action %q", table.Name, action)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func Export(schema model.SchemaData, format ExportFormat) (string, error) {
 	switch format {
-	case FormatMySQL:
-		return exportMySQL(schema)
-	case FormatPostgres:
-		return exportPostgres(schema)
-	case FormatMongo:
-		return exportMongo(schema)
+	case FormatMySQL, FormatPostgres, FormatMongo:
 	default:
-		return "", fmt.Errorf("unsupported format: %s", format)
+		return "", fmt.Errorf("unsupported format: %q", string(format))
+	}
+
+	if err := Validate(schema); err != nil {
+		return "", err
+	}
+
+	switch format {
+	case FormatMySQL:
+		return exportMySQL(schema), nil
+	case FormatPostgres:
+		return exportPostgres(schema), nil
+	default:
+		return exportMongo(schema), nil
 	}
 }
 
-func exportMySQL(schema model.SchemaData) (string, error) {
+// ---------- quoting helpers ----------
+
+func quoteMySQLIdent(s string) string {
+	return "`" + strings.ReplaceAll(s, "`", "``") + "`"
+}
+
+func quotePgIdent(s string) string {
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+}
+
+func quoteMySQLString(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func quotePgString(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func quoteJS(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func joinQuoted(values []string, quote func(string) string) string {
+	out := make([]string, len(values))
+	for i, v := range values {
+		out[i] = quote(v)
+	}
+	return strings.Join(out, ", ")
+}
+
+func normalizeAction(a string) string {
+	return strings.ToUpper(strings.Join(strings.Fields(a), " "))
+}
+
+func fkConstraintName(table, column string) string {
+	name := "fk_" + table + "_" + column
+	if len(name) > 63 { // PostgreSQL identifier limit (MySQL: 64)
+		name = name[:63]
+	}
+	return name
+}
+
+// ---------- defaults ----------
+
+var funcCallRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.]*\(.*\)$`)
+
+var sqlKeywordsDefaults = map[string]bool{
+	"NULL":              true,
+	"CURRENT_TIMESTAMP": true,
+	"CURRENT_DATE":      true,
+	"CURRENT_TIME":      true,
+	"LOCALTIMESTAMP":    true,
+	"LOCALTIME":         true,
+}
+
+type defaultKind int
+
+const (
+	defaultString defaultKind = iota
+	defaultNumber
+	defaultBool
+	defaultKeyword
+	defaultFunc
+)
+
+func classifyDefault(def string) defaultKind {
+	upper := strings.ToUpper(strings.TrimSpace(def))
+	switch {
+	case sqlKeywordsDefaults[upper]:
+		return defaultKeyword
+	case upper == "TRUE" || upper == "FALSE":
+		return defaultBool
+	case funcCallRe.MatchString(strings.TrimSpace(def)):
+		return defaultFunc
+	}
+	if _, err := strconv.ParseFloat(strings.TrimSpace(def), 64); err == nil {
+		return defaultNumber
+	}
+	return defaultString
+}
+
+func formatDefaultMySQL(def string, t colType) string {
+	trimmed := strings.TrimSpace(def)
+	upper := strings.ToUpper(trimmed)
+	switch classifyDefault(def) {
+	case defaultKeyword:
+		return upper
+	case defaultBool:
+		if t.Base == "BOOLEAN" || t.isInteger() {
+			if upper == "TRUE" {
+				return "1"
+			}
+			return "0"
+		}
+		return upper
+	case defaultFunc:
+		if upper == "NOW()" || strings.HasPrefix(upper, "CURRENT_TIMESTAMP(") {
+			return upper
+		}
+		// MySQL 8.0.13+ requires expression defaults to be parenthesized.
+		return "(" + trimmed + ")"
+	case defaultNumber:
+		if t.isText() || t.Base == "CHAR" || t.Base == "VARCHAR" || t.Base == "ENUM" || t.Base == "SET" {
+			return quoteMySQLString(def)
+		}
+		return trimmed
+	}
+	return quoteMySQLString(def)
+}
+
+func formatDefaultPostgres(def string, t colType) string {
+	trimmed := strings.TrimSpace(def)
+	upper := strings.ToUpper(trimmed)
+	switch classifyDefault(def) {
+	case defaultKeyword:
+		return upper
+	case defaultBool:
+		if t.isInteger() {
+			if upper == "TRUE" {
+				return "1"
+			}
+			return "0"
+		}
+		return upper
+	case defaultFunc:
+		return trimmed
+	case defaultNumber:
+		if t.Base == "BOOLEAN" {
+			if n, _ := strconv.ParseFloat(trimmed, 64); n != 0 {
+				return "TRUE"
+			}
+			return "FALSE"
+		}
+		if t.isText() || t.Base == "CHAR" || t.Base == "VARCHAR" || t.Base == "ENUM" || t.Base == "UUID" {
+			return quotePgString(def)
+		}
+		return trimmed
+	}
+	return quotePgString(def)
+}
+
+// ---------- MySQL ----------
+
+func exportMySQL(schema model.SchemaData) string {
 	var sb strings.Builder
 
 	sb.WriteString("-- MySQL Schema Export\n")
 	sb.WriteString("-- Generated by DB Schema Generator\n\n")
 
 	for _, table := range schema.Tables {
-		sb.WriteString(fmt.Sprintf("CREATE TABLE `%s` (\n", table.Name))
+		fmt.Fprintf(&sb, "CREATE TABLE %s (\n", quoteMySQLIdent(table.Name))
 
-		var columns []string
+		var lines []string
 		var primaryKeys []string
 
 		for _, col := range table.Columns {
-			colDef := fmt.Sprintf("  `%s` %s", col.Name, mapTypeToMySQL(col.Type))
+			t, _ := parseType(col) // validated already
+			autoInc := col.AutoIncrement || t.Serial
 
-			if col.NotNull {
-				colDef += " NOT NULL"
+			def := "  " + quoteMySQLIdent(col.Name) + " " + mysqlType(t, col.EnumValues)
+			if col.NotNull || col.PrimaryKey || autoInc {
+				def += " NOT NULL"
 			}
-
-			if col.AutoIncrement {
-				colDef += " AUTO_INCREMENT"
+			if col.Default != nil && !autoInc {
+				def += " DEFAULT " + formatDefaultMySQL(string(*col.Default), t)
 			}
-
-			if col.Unique && !col.PrimaryKey {
-				colDef += " UNIQUE"
+			if autoInc {
+				def += " AUTO_INCREMENT"
 			}
-
-			if col.Default != nil {
-				colDef += fmt.Sprintf(" DEFAULT %s", formatDefaultMySQL(*col.Default, col.Type))
+			// AUTO_INCREMENT columns must be indexed.
+			if (col.Unique || (autoInc && !col.PrimaryKey)) && !col.PrimaryKey {
+				def += " UNIQUE"
 			}
-
-			if len(col.EnumValues) > 0 && strings.ToUpper(col.Type) == "ENUM" {
-				enumVals := make([]string, len(col.EnumValues))
-				for i, v := range col.EnumValues {
-					enumVals[i] = fmt.Sprintf("'%s'", v)
-				}
-				colDef = fmt.Sprintf("  `%s` ENUM(%s)", col.Name, strings.Join(enumVals, ", "))
-				if col.NotNull {
-					colDef += " NOT NULL"
-				}
-			}
-
-			columns = append(columns, colDef)
+			lines = append(lines, def)
 
 			if col.PrimaryKey {
-				primaryKeys = append(primaryKeys, fmt.Sprintf("`%s`", col.Name))
+				primaryKeys = append(primaryKeys, quoteMySQLIdent(col.Name))
 			}
 		}
 
 		if len(primaryKeys) > 0 {
-			columns = append(columns, fmt.Sprintf("  PRIMARY KEY (%s)", strings.Join(primaryKeys, ", ")))
+			lines = append(lines, "  PRIMARY KEY ("+strings.Join(primaryKeys, ", ")+")")
 		}
 
-		for _, fk := range table.ForeignKeys {
-			fkDef := fmt.Sprintf("  FOREIGN KEY (`%s`) REFERENCES `%s`(`%s`)",
-				fk.Column, fk.References.Table, fk.References.Column)
-			if fk.OnDelete != "" {
-				fkDef += fmt.Sprintf(" ON DELETE %s", fk.OnDelete)
-			}
-			if fk.OnUpdate != "" {
-				fkDef += fmt.Sprintf(" ON UPDATE %s", fk.OnUpdate)
-			}
-			columns = append(columns, fkDef)
-		}
-
-		sb.WriteString(strings.Join(columns, ",\n"))
+		sb.WriteString(strings.Join(lines, ",\n"))
 
 		engine := "InnoDB"
-		if table.Engine != "" {
-			engine = table.Engine
+		if e, ok := mysqlEngines[strings.ToUpper(strings.TrimSpace(table.Engine))]; ok {
+			engine = e
 		}
-		sb.WriteString(fmt.Sprintf("\n) ENGINE=%s DEFAULT CHARSET=utf8mb4;\n\n", engine))
+		fmt.Fprintf(&sb, "\n) ENGINE=%s DEFAULT CHARSET=utf8mb4;\n\n", engine)
 	}
 
-	return sb.String(), nil
+	// Foreign keys are added after all tables exist, so table order does not matter.
+	for _, table := range schema.Tables {
+		for _, fk := range table.ForeignKeys {
+			fmt.Fprintf(&sb, "ALTER TABLE %s ADD CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s (%s)",
+				quoteMySQLIdent(table.Name),
+				quoteMySQLIdent(fkConstraintName(table.Name, fk.Column)),
+				quoteMySQLIdent(fk.Column),
+				quoteMySQLIdent(fk.References.Table),
+				quoteMySQLIdent(fk.References.Column))
+			writeActions(&sb, fk)
+			sb.WriteString(";\n")
+		}
+	}
+
+	return strings.TrimRight(sb.String(), "\n") + "\n"
 }
 
-func exportPostgres(schema model.SchemaData) (string, error) {
+func writeActions(sb *strings.Builder, fk model.ForeignKey) {
+	if fk.OnDelete != "" {
+		sb.WriteString(" ON DELETE " + normalizeAction(fk.OnDelete))
+	}
+	if fk.OnUpdate != "" {
+		sb.WriteString(" ON UPDATE " + normalizeAction(fk.OnUpdate))
+	}
+}
+
+// ---------- PostgreSQL ----------
+
+func pgEnumName(table, column string) string {
+	return table + "_" + column + "_enum"
+}
+
+func exportPostgres(schema model.SchemaData) string {
 	var sb strings.Builder
 
 	sb.WriteString("-- PostgreSQL Schema Export\n")
 	sb.WriteString("-- Generated by DB Schema Generator\n\n")
 
-	// First, create ENUM types if needed
+	// ENUM types must exist before the tables that use them.
 	for _, table := range schema.Tables {
 		for _, col := range table.Columns {
-			if strings.ToUpper(col.Type) == "ENUM" && len(col.EnumValues) > 0 {
-				enumName := fmt.Sprintf("%s_%s_enum", table.Name, col.Name)
-				enumVals := make([]string, len(col.EnumValues))
-				for i, v := range col.EnumValues {
-					enumVals[i] = fmt.Sprintf("'%s'", v)
-				}
-				sb.WriteString(fmt.Sprintf("CREATE TYPE %s AS ENUM (%s);\n\n", enumName, strings.Join(enumVals, ", ")))
+			t, _ := parseType(col)
+			if t.Base == "ENUM" {
+				fmt.Fprintf(&sb, "CREATE TYPE %s AS ENUM (%s);\n\n",
+					quotePgIdent(pgEnumName(table.Name, col.Name)),
+					joinQuoted(col.EnumValues, quotePgString))
 			}
 		}
 	}
 
 	for _, table := range schema.Tables {
-		sb.WriteString(fmt.Sprintf("CREATE TABLE \"%s\" (\n", table.Name))
+		fmt.Fprintf(&sb, "CREATE TABLE %s (\n", quotePgIdent(table.Name))
 
-		var columns []string
+		var lines []string
 		var primaryKeys []string
 
 		for _, col := range table.Columns {
-			pgType := mapTypeToPostgres(col.Type)
+			t, _ := parseType(col)
+			autoInc := col.AutoIncrement || t.Serial
 
-			if col.AutoIncrement {
-				if strings.Contains(strings.ToUpper(col.Type), "BIG") {
+			pgType := postgresType(t)
+			if autoInc {
+				switch t.Base {
+				case "BIGINT":
 					pgType = "BIGSERIAL"
-				} else {
+				case "TINYINT", "SMALLINT":
+					pgType = "SMALLSERIAL"
+				default:
 					pgType = "SERIAL"
 				}
 			}
-
-			if strings.ToUpper(col.Type) == "ENUM" && len(col.EnumValues) > 0 {
-				pgType = fmt.Sprintf("%s_%s_enum", table.Name, col.Name)
+			if t.Base == "ENUM" {
+				pgType = quotePgIdent(pgEnumName(table.Name, col.Name))
 			}
 
-			colDef := fmt.Sprintf("  \"%s\" %s", col.Name, pgType)
-
-			if col.NotNull && !col.AutoIncrement {
-				colDef += " NOT NULL"
+			def := "  " + quotePgIdent(col.Name) + " " + pgType
+			if (col.NotNull || col.PrimaryKey) && !autoInc {
+				def += " NOT NULL"
 			}
-
+			if col.Default != nil && !autoInc {
+				def += " DEFAULT " + formatDefaultPostgres(string(*col.Default), t)
+			}
 			if col.Unique && !col.PrimaryKey {
-				colDef += " UNIQUE"
+				def += " UNIQUE"
 			}
-
-			if col.Default != nil && !col.AutoIncrement {
-				colDef += fmt.Sprintf(" DEFAULT %s", formatDefaultPostgres(*col.Default, col.Type))
-			}
-
-			columns = append(columns, colDef)
+			lines = append(lines, def)
 
 			if col.PrimaryKey {
-				primaryKeys = append(primaryKeys, fmt.Sprintf("\"%s\"", col.Name))
+				primaryKeys = append(primaryKeys, quotePgIdent(col.Name))
 			}
 		}
 
 		if len(primaryKeys) > 0 {
-			columns = append(columns, fmt.Sprintf("  PRIMARY KEY (%s)", strings.Join(primaryKeys, ", ")))
+			lines = append(lines, "  PRIMARY KEY ("+strings.Join(primaryKeys, ", ")+")")
 		}
 
-		for _, fk := range table.ForeignKeys {
-			fkDef := fmt.Sprintf("  FOREIGN KEY (\"%s\") REFERENCES \"%s\"(\"%s\")",
-				fk.Column, fk.References.Table, fk.References.Column)
-			if fk.OnDelete != "" {
-				fkDef += fmt.Sprintf(" ON DELETE %s", fk.OnDelete)
-			}
-			if fk.OnUpdate != "" {
-				fkDef += fmt.Sprintf(" ON UPDATE %s", fk.OnUpdate)
-			}
-			columns = append(columns, fkDef)
-		}
-
-		sb.WriteString(strings.Join(columns, ",\n"))
+		sb.WriteString(strings.Join(lines, ",\n"))
 		sb.WriteString("\n);\n\n")
 	}
 
-	return sb.String(), nil
+	for _, table := range schema.Tables {
+		for _, fk := range table.ForeignKeys {
+			fmt.Fprintf(&sb, "ALTER TABLE %s ADD CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s (%s)",
+				quotePgIdent(table.Name),
+				quotePgIdent(fkConstraintName(table.Name, fk.Column)),
+				quotePgIdent(fk.Column),
+				quotePgIdent(fk.References.Table),
+				quotePgIdent(fk.References.Column))
+			writeActions(&sb, fk)
+			sb.WriteString(";\n")
+		}
+	}
+
+	return strings.TrimRight(sb.String(), "\n") + "\n"
 }
 
-func exportMongo(schema model.SchemaData) (string, error) {
+// ---------- MongoDB ----------
+
+func exportMongo(schema model.SchemaData) string {
 	var sb strings.Builder
 
 	sb.WriteString("// MongoDB Schema Export (Validator)\n")
 	sb.WriteString("// Generated by DB Schema Generator\n\n")
 
 	for _, table := range schema.Tables {
-		sb.WriteString(fmt.Sprintf("db.createCollection(\"%s\", {\n", table.Name))
+		coll := quoteJS(table.Name)
+		fmt.Fprintf(&sb, "db.createCollection(%s, {\n", coll)
 		sb.WriteString("  validator: {\n")
 		sb.WriteString("    $jsonSchema: {\n")
 		sb.WriteString("      bsonType: \"object\",\n")
@@ -205,29 +476,35 @@ func exportMongo(schema model.SchemaData) (string, error) {
 		var required []string
 		for _, col := range table.Columns {
 			if col.NotNull || col.PrimaryKey {
-				required = append(required, fmt.Sprintf("\"%s\"", col.Name))
+				required = append(required, quoteJS(col.Name))
 			}
 		}
-
 		if len(required) > 0 {
-			sb.WriteString(fmt.Sprintf("      required: [%s],\n", strings.Join(required, ", ")))
+			fmt.Fprintf(&sb, "      required: [%s],\n", strings.Join(required, ", "))
 		}
 
 		sb.WriteString("      properties: {\n")
 
 		var props []string
 		for _, col := range table.Columns {
-			prop := fmt.Sprintf("        \"%s\": {\n", col.Name)
-			prop += fmt.Sprintf("          bsonType: \"%s\"", mapTypeToMongo(col.Type))
-
-			if len(col.EnumValues) > 0 {
-				enumVals := make([]string, len(col.EnumValues))
-				for i, v := range col.EnumValues {
-					enumVals[i] = fmt.Sprintf("\"%s\"", v)
-				}
-				prop += fmt.Sprintf(",\n          enum: [%s]", strings.Join(enumVals, ", "))
+			t, _ := parseType(col)
+			bson := quoteJS(mongoType(t))
+			if !col.NotNull && !col.PrimaryKey {
+				bson = "[" + bson + ", \"null\"]"
 			}
 
+			prop := fmt.Sprintf("        %s: {\n          bsonType: %s", quoteJS(col.Name), bson)
+			if len(col.EnumValues) > 0 {
+				if t.Base == "SET" {
+					prop += fmt.Sprintf(",\n          items: { enum: [%s] }", joinQuoted(col.EnumValues, quoteJS))
+				} else {
+					values := joinQuoted(col.EnumValues, quoteJS)
+					if !col.NotNull && !col.PrimaryKey {
+						values += ", null"
+					}
+					prop += fmt.Sprintf(",\n          enum: [%s]", values)
+				}
+			}
 			prop += "\n        }"
 			props = append(props, prop)
 		}
@@ -238,123 +515,26 @@ func exportMongo(schema model.SchemaData) (string, error) {
 		sb.WriteString("  }\n")
 		sb.WriteString("});\n\n")
 
-		// Create indexes for foreign keys
+		// Index foreign key fields for lookups.
 		for _, fk := range table.ForeignKeys {
-			sb.WriteString(fmt.Sprintf("db.%s.createIndex({ \"%s\": 1 });\n", table.Name, fk.Column))
+			fmt.Fprintf(&sb, "db.getCollection(%s).createIndex({ %s: 1 });\n", coll, quoteJS(fk.Column))
 		}
 
-		// Create unique indexes
+		// Unique indexes (primary key fields included, as Mongo only enforces _id).
+		var pk []string
 		for _, col := range table.Columns {
-			if col.Unique || col.PrimaryKey {
-				sb.WriteString(fmt.Sprintf("db.%s.createIndex({ \"%s\": 1 }, { unique: true });\n", table.Name, col.Name))
+			if col.PrimaryKey {
+				pk = append(pk, quoteJS(col.Name)+": 1")
+			} else if col.Unique {
+				fmt.Fprintf(&sb, "db.getCollection(%s).createIndex({ %s: 1 }, { unique: true });\n", coll, quoteJS(col.Name))
 			}
+		}
+		if len(pk) > 0 {
+			fmt.Fprintf(&sb, "db.getCollection(%s).createIndex({ %s }, { unique: true });\n", coll, strings.Join(pk, ", "))
 		}
 
 		sb.WriteString("\n")
 	}
 
-	return sb.String(), nil
-}
-
-func mapTypeToMySQL(t string) string {
-	upper := strings.ToUpper(t)
-	switch upper {
-	case "INTEGER", "INT":
-		return "INT"
-	case "SERIAL":
-		return "INT"
-	case "BIGSERIAL":
-		return "BIGINT"
-	case "DOUBLE PRECISION":
-		return "DOUBLE"
-	case "BOOLEAN":
-		return "TINYINT(1)"
-	case "TIMESTAMPTZ":
-		return "TIMESTAMP"
-	case "JSONB":
-		return "JSON"
-	case "UUID":
-		return "CHAR(36)"
-	default:
-		return upper
-	}
-}
-
-func mapTypeToPostgres(t string) string {
-	upper := strings.ToUpper(t)
-	switch upper {
-	case "INT":
-		return "INTEGER"
-	case "TINYINT", "TINYINT(1)":
-		return "BOOLEAN"
-	case "DOUBLE":
-		return "DOUBLE PRECISION"
-	case "DATETIME":
-		return "TIMESTAMP"
-	case "LONGTEXT", "MEDIUMTEXT", "TINYTEXT":
-		return "TEXT"
-	case "LONGBLOB", "MEDIUMBLOB", "TINYBLOB", "BLOB":
-		return "BYTEA"
-	case "BINARY", "VARBINARY":
-		return "BYTEA"
-	default:
-		return upper
-	}
-}
-
-func mapTypeToMongo(t string) string {
-	upper := strings.ToUpper(t)
-	switch {
-	case strings.Contains(upper, "INT") || upper == "SERIAL" || upper == "BIGSERIAL":
-		if strings.Contains(upper, "BIG") {
-			return "long"
-		}
-		return "int"
-	case strings.Contains(upper, "FLOAT") || strings.Contains(upper, "DOUBLE") ||
-		strings.Contains(upper, "DECIMAL") || strings.Contains(upper, "NUMERIC") || upper == "REAL":
-		return "double"
-	case strings.Contains(upper, "BOOL"):
-		return "bool"
-	case strings.Contains(upper, "DATE") || strings.Contains(upper, "TIME"):
-		return "date"
-	case upper == "JSON" || upper == "JSONB":
-		return "object"
-	case upper == "UUID":
-		return "string"
-	default:
-		return "string"
-	}
-}
-
-func formatDefaultMySQL(def string, colType string) string {
-	upper := strings.ToUpper(def)
-	if upper == "NULL" || upper == "CURRENT_TIMESTAMP" || upper == "NOW()" {
-		return upper
-	}
-	if upper == "TRUE" {
-		return "1"
-	}
-	if upper == "FALSE" {
-		return "0"
-	}
-	// Check if numeric
-	if _, err := fmt.Sscanf(def, "%f", new(float64)); err == nil {
-		return def
-	}
-	return fmt.Sprintf("'%s'", def)
-}
-
-func formatDefaultPostgres(def string, colType string) string {
-	upper := strings.ToUpper(def)
-	if upper == "NULL" || upper == "NOW()" || upper == "CURRENT_TIMESTAMP" {
-		return upper
-	}
-	if upper == "TRUE" || upper == "FALSE" {
-		return upper
-	}
-	// Check if numeric
-	if _, err := fmt.Sscanf(def, "%f", new(float64)); err == nil {
-		return def
-	}
-	return fmt.Sprintf("'%s'", def)
+	return strings.TrimRight(sb.String(), "\n") + "\n"
 }

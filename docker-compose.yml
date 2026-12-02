@@ -10,7 +10,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+      - "${DB_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d mydb"]
       interval: 5s
@@ -24,30 +24,32 @@ services:
     container_name: db-schemas-server
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "${SERVER_PORT:-8000}:8000"
     env_file:
-      - ./server/.env
+      - path: ./server/.env
+        required: false
     environment:
       PORT: 8000
-      CLIENT_URL: http://localhost:3000
-      JWT_SECRET: ${JWT_SECRET:-your-super-secret-jwt-key-change-in-production}
+      CLIENT_URL: ${CLIENT_URL:-http://localhost:3000}
+      JWT_SECRET: ${JWT_SECRET:-change-me-in-production-please-32chars}
       DB_DSN: postgres://postgres:postgres@db:5432/mydb?sslmode=disable
     depends_on:
       db:
         condition: service_healthy
 
-  # client:
-  #   build:
-  #     context: ./client
-  #     dockerfile: Dockerfile
-  #     args:
-  #       NEXT_PUBLIC_API_URL: http://localhost:8000/api
-  #   container_name: db-schemas-client
-  #   restart: unless-stopped
-  #   ports:
-  #     - "3000:3000"
-  #   depends_on:
-  #     - server
+  client:
+    build:
+      context: ./client
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000/api}
+    container_name: db-schemas-client
+    restart: unless-stopped
+    ports:
+      - "${CLIENT_PORT:-3000}:3000"
+    depends_on:
+      server:
+        condition: service_healthy
 
 volumes:
   postgres_data:

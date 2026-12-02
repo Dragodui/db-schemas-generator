@@ -1,22 +1,31 @@
 package handler
 
 import (
-	"crypto/rand"
-	"encoding/hex"
-	"encoding/json"
+	"crypto/subtle"
+	"log"
 	"net/http"
-	"strconv"
+	"strings"
 
+	"github.com/Dragodui/db-schemas-generator/internal/exporter"
 	"github.com/Dragodui/db-schemas-generator/internal/middleware"
 	"github.com/Dragodui/db-schemas-generator/internal/model"
+	"github.com/Dragodui/db-schemas-generator/internal/pkg/security"
 	"github.com/Dragodui/db-schemas-generator/internal/repository"
 	"github.com/go-chi/chi/v5"
 )
 
-func generateShareToken() string {
-	bytes := make([]byte, 16)
-	rand.Read(bytes)
-	return hex.EncodeToString(bytes)
+const maxSchemaNameLen = 128
+
+// Access levels returned to the client.
+const (
+	accessOwner = "owner"
+	accessEdit  = model.ShareEdit
+	accessView  = model.ShareView
+)
+
+func generateShareToken() *string {
+	t := security.RandomToken(16)
+	return &t
 }
 
 type SchemaHandler struct {
@@ -34,10 +43,9 @@ type CreateSchemaRequest struct {
 }
 
 type UpdateSchemaRequest struct {
-	Name        *string           `json:"name,omitempty"`
-	Data        *model.SchemaData `json:"data,omitempty"`
-	IsPublic    *bool             `json:"is_public,omitempty"`
-	ShareAccess *string           `json:"share_access,omitempty"` // none, view, edit
+	Name     *string           `json:"name,omitempty"`
+	Data     *model.SchemaData `json:"data,omitempty"`
+	IsPublic *bool             `json:"is_public,omitempty"`
 }
 
 type ShareSchemaRequest struct {
@@ -50,344 +58,332 @@ type ShareResponse struct {
 	ShareURL    string `json:"share_url"`
 }
 
+// SchemaView is a schema plus the caller's access level.
+type SchemaView struct {
+	*model.Schema
+	AccessLevel string `json:"access_level"` // owner, edit, view
+}
+
+func validateName(name string) (string, string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", "name is required"
+	}
+	if len([]rune(name)) > maxSchemaNameLen {
+		return "", "name must be at most 128 characters"
+	}
+	return name, ""
+}
+
+func tokenMatches(schema *model.Schema, token string) bool {
+	return token != "" && schema.ShareToken != nil &&
+		subtle.ConstantTimeCompare([]byte(*schema.ShareToken), []byte(token)) == 1
+}
+
+// accessLevel returns what the caller may do with the schema, or "" for nothing.
+func accessLevel(r *http.Request, schema *model.Schema) string {
+	if userID, ok := middleware.GetUserID(r.Context()); ok && schema.UserID == userID {
+		return accessOwner
+	}
+	if tokenMatches(schema, r.URL.Query().Get("token")) {
+		switch schema.ShareAccess {
+		case model.ShareEdit:
+			return accessEdit
+		case model.ShareView:
+			return accessView
+		}
+	}
+	if schema.IsPublic {
+		return accessView
+	}
+	return ""
+}
+
+// view hides owner-only fields from everyone except the owner.
+func view(schema *model.Schema, level string) SchemaView {
+	if level != accessOwner {
+		copy := *schema
+		copy.ShareToken = nil
+		schema = &copy
+	}
+	return SchemaView{Schema: schema, AccessLevel: level}
+}
+
+// loadSchema fetches the schema from the {id} URL parameter. It writes the error
+// response itself and returns ok=false on failure, including when the caller
+// has no access (reported as 404 so private schemas are not revealed).
+func loadSchema(repo repository.SchemaRepository, w http.ResponseWriter, r *http.Request) (*model.Schema, string, bool) {
+	id, ok := idParam(w, r)
+	if !ok {
+		return nil, "", false
+	}
+
+	schema, err := repo.FindByID(id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to fetch schema")
+		return nil, "", false
+	}
+	if schema == nil {
+		writeError(w, http.StatusNotFound, "schema not found")
+		return nil, "", false
+	}
+
+	level := accessLevel(r, schema)
+	if level == "" {
+		writeError(w, http.StatusNotFound, "schema not found")
+		return nil, "", false
+	}
+	return schema, level, true
+}
+
+// loadOwned is loadSchema restricted to the owner.
+func (h *SchemaHandler) loadOwned(w http.ResponseWriter, r *http.Request) (*model.Schema, bool) {
+	schema, level, ok := loadSchema(h.schemaRepo, w, r)
+	if !ok {
+		return nil, false
+	}
+	if level != accessOwner {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return nil, false
+	}
+	return schema, true
+}
+
 func (h *SchemaHandler) Create(w http.ResponseWriter, r *http.Request) {
 	userID, ok := middleware.GetUserID(r.Context())
 	if !ok {
-		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
 	var req CreateSchemaRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 
-	if req.Name == "" {
-		http.Error(w, `{"error":"name is required"}`, http.StatusBadRequest)
+	name, msg := validateName(req.Name)
+	if msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+	if err := exporter.CheckLimits(req.Data); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
 	schema := &model.Schema{
-		UserID:   userID,
-		Name:     req.Name,
-		Data:     req.Data,
-		IsPublic: req.IsPublic,
+		UserID:      userID,
+		Name:        name,
+		Data:        req.Data,
+		IsPublic:    req.IsPublic,
+		ShareAccess: model.ShareNone,
 	}
 
 	if err := h.schemaRepo.Create(schema); err != nil {
-		http.Error(w, `{"error":"failed to create schema"}`, http.StatusInternalServerError)
+		log.Printf("create schema: %v", err)
+		writeError(w, http.StatusInternalServerError, "failed to create schema")
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(schema)
+	writeJSON(w, http.StatusCreated, view(schema, accessOwner))
 }
 
 func (h *SchemaHandler) GetByID(w http.ResponseWriter, r *http.Request) {
-	idStr := chi.URLParam(r, "id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, `{"error":"invalid schema id"}`, http.StatusBadRequest)
+	schema, level, ok := loadSchema(h.schemaRepo, w, r)
+	if !ok {
 		return
 	}
-
-	schema, err := h.schemaRepo.FindByID(id)
-	if err != nil {
-		http.Error(w, `{"error":"failed to fetch schema"}`, http.StatusInternalServerError)
-		return
-	}
-	if schema == nil {
-		http.Error(w, `{"error":"schema not found"}`, http.StatusNotFound)
-		return
-	}
-
-	// Check access
-	userID, hasUser := middleware.GetUserID(r.Context())
-	shareToken := r.URL.Query().Get("token")
-
-	isOwner := hasUser && schema.UserID == userID
-	hasValidShareToken := shareToken != "" && schema.ShareToken == shareToken && schema.ShareAccess != "none"
-
-	if !schema.IsPublic && !isOwner && !hasValidShareToken {
-		http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
-		return
-	}
-
-	// Add access level info to response
-	response := struct {
-		*model.Schema
-		AccessLevel string `json:"access_level"` // owner, edit, view
-	}{
-		Schema: schema,
-	}
-
-	if isOwner {
-		response.AccessLevel = "owner"
-	} else if hasValidShareToken && schema.ShareAccess == "edit" {
-		response.AccessLevel = "edit"
-	} else {
-		response.AccessLevel = "view"
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
+	writeJSON(w, http.StatusOK, view(schema, level))
 }
 
-// GetByShareToken fetches schema by share token
+// GetByShareToken fetches a schema by its share link token.
 func (h *SchemaHandler) GetByShareToken(w http.ResponseWriter, r *http.Request) {
 	token := chi.URLParam(r, "token")
 	if token == "" {
-		http.Error(w, `{"error":"token required"}`, http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "token required")
 		return
 	}
 
 	schema, err := h.schemaRepo.FindByShareToken(token)
 	if err != nil {
-		http.Error(w, `{"error":"failed to fetch schema"}`, http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "failed to fetch schema")
 		return
 	}
-	if schema == nil || schema.ShareAccess == "none" {
-		http.Error(w, `{"error":"schema not found or sharing disabled"}`, http.StatusNotFound)
+	if schema == nil || schema.ShareAccess == model.ShareNone {
+		writeError(w, http.StatusNotFound, "schema not found or sharing disabled")
 		return
 	}
 
-	response := struct {
-		*model.Schema
-		AccessLevel string `json:"access_level"`
-	}{
-		Schema:      schema,
-		AccessLevel: schema.ShareAccess,
+	level := schema.ShareAccess
+	if userID, ok := middleware.GetUserID(r.Context()); ok && userID == schema.UserID {
+		level = accessOwner
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
+	writeJSON(w, http.StatusOK, view(schema, level))
 }
 
 func (h *SchemaHandler) GetMySchemas(w http.ResponseWriter, r *http.Request) {
 	userID, ok := middleware.GetUserID(r.Context())
 	if !ok {
-		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
 	schemas, err := h.schemaRepo.FindByUserID(userID)
 	if err != nil {
-		http.Error(w, `{"error":"failed to fetch schemas"}`, http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "failed to fetch schemas")
 		return
 	}
+	if schemas == nil {
+		schemas = []model.Schema{}
+	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(schemas)
+	writeJSON(w, http.StatusOK, schemas)
 }
 
 func (h *SchemaHandler) GetPublic(w http.ResponseWriter, r *http.Request) {
 	schemas, err := h.schemaRepo.FindPublic()
 	if err != nil {
-		http.Error(w, `{"error":"failed to fetch schemas"}`, http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "failed to fetch schemas")
 		return
 	}
+	for i := range schemas {
+		schemas[i].ShareToken = nil
+	}
+	if schemas == nil {
+		schemas = []model.Schema{}
+	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(schemas)
+	writeJSON(w, http.StatusOK, schemas)
 }
 
+// Update changes a schema. The owner may change everything; a share link with
+// edit access may change the name and data.
 func (h *SchemaHandler) Update(w http.ResponseWriter, r *http.Request) {
-	idStr := chi.URLParam(r, "id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, `{"error":"invalid schema id"}`, http.StatusBadRequest)
+	schema, level, ok := loadSchema(h.schemaRepo, w, r)
+	if !ok {
 		return
 	}
-
-	schema, err := h.schemaRepo.FindByID(id)
-	if err != nil {
-		http.Error(w, `{"error":"failed to fetch schema"}`, http.StatusInternalServerError)
-		return
-	}
-	if schema == nil {
-		http.Error(w, `{"error":"schema not found"}`, http.StatusNotFound)
-		return
-	}
-
-	// Check access - owner or share token with edit access
-	userID, hasUser := middleware.GetUserID(r.Context())
-	shareToken := r.URL.Query().Get("token")
-
-	isOwner := hasUser && schema.UserID == userID
-	canEdit := shareToken != "" && schema.ShareToken == shareToken && schema.ShareAccess == "edit"
-
-	if !isOwner && !canEdit {
-		http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
+	if level != accessOwner && level != accessEdit {
+		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
 
 	var req UpdateSchemaRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 
 	if req.Name != nil {
-		schema.Name = *req.Name
+		name, msg := validateName(*req.Name)
+		if msg != "" {
+			writeError(w, http.StatusBadRequest, msg)
+			return
+		}
+		schema.Name = name
 	}
 	if req.Data != nil {
+		if err := exporter.CheckLimits(*req.Data); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		schema.Data = *req.Data
 	}
-	// Only owner can change public/share settings
-	if isOwner {
-		if req.IsPublic != nil {
-			schema.IsPublic = *req.IsPublic
+	if req.IsPublic != nil {
+		if level != accessOwner {
+			writeError(w, http.StatusForbidden, "only the owner can change visibility")
+			return
 		}
-		if req.ShareAccess != nil {
-			schema.ShareAccess = *req.ShareAccess
-		}
+		schema.IsPublic = *req.IsPublic
 	}
 
 	if err := h.schemaRepo.Update(schema); err != nil {
-		http.Error(w, `{"error":"failed to update schema"}`, http.StatusInternalServerError)
+		log.Printf("update schema: %v", err)
+		writeError(w, http.StatusInternalServerError, "failed to update schema")
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(schema)
+	writeJSON(w, http.StatusOK, view(schema, level))
 }
 
-// UpdateShare updates sharing settings and generates share token
+func shareResponse(schema *model.Schema) ShareResponse {
+	resp := ShareResponse{ShareAccess: schema.ShareAccess}
+	if schema.ShareToken != nil {
+		resp.ShareToken = *schema.ShareToken
+		resp.ShareURL = "/shared/" + *schema.ShareToken
+	}
+	return resp
+}
+
+// UpdateShare updates link-sharing settings and creates a token when needed.
 func (h *SchemaHandler) UpdateShare(w http.ResponseWriter, r *http.Request) {
-	userID, ok := middleware.GetUserID(r.Context())
+	schema, ok := h.loadOwned(w, r)
 	if !ok {
-		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-		return
-	}
-
-	idStr := chi.URLParam(r, "id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, `{"error":"invalid schema id"}`, http.StatusBadRequest)
-		return
-	}
-
-	schema, err := h.schemaRepo.FindByID(id)
-	if err != nil {
-		http.Error(w, `{"error":"failed to fetch schema"}`, http.StatusInternalServerError)
-		return
-	}
-	if schema == nil {
-		http.Error(w, `{"error":"schema not found"}`, http.StatusNotFound)
-		return
-	}
-
-	if schema.UserID != userID {
-		http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
 		return
 	}
 
 	var req ShareSchemaRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 
-	// Validate access level
-	if req.Access != "none" && req.Access != "view" && req.Access != "edit" {
-		http.Error(w, `{"error":"invalid access level, must be: none, view, or edit"}`, http.StatusBadRequest)
+	switch req.Access {
+	case model.ShareNone:
+		schema.ShareToken = nil
+	case model.ShareView, model.ShareEdit:
+		if schema.ShareToken == nil {
+			schema.ShareToken = generateShareToken()
+		}
+	default:
+		writeError(w, http.StatusBadRequest, "invalid access level, must be: none, view, or edit")
 		return
 	}
-
 	schema.ShareAccess = req.Access
 
-	// Generate token if sharing is enabled and no token exists
-	if req.Access != "none" && schema.ShareToken == "" {
-		schema.ShareToken = generateShareToken()
-	}
-
-	// Clear token if sharing is disabled
-	if req.Access == "none" {
-		schema.ShareToken = ""
-	}
-
 	if err := h.schemaRepo.Update(schema); err != nil {
-		http.Error(w, `{"error":"failed to update schema"}`, http.StatusInternalServerError)
+		log.Printf("update share: %v", err)
+		writeError(w, http.StatusInternalServerError, "failed to update schema")
 		return
 	}
 
-	response := ShareResponse{
-		ShareToken:  schema.ShareToken,
-		ShareAccess: schema.ShareAccess,
-	}
-	if schema.ShareToken != "" {
-		response.ShareURL = "/shared/" + schema.ShareToken
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
+	writeJSON(w, http.StatusOK, shareResponse(schema))
 }
 
-// RegenerateShareToken creates a new share token
+// RegenerateShareToken replaces the share token, invalidating old links.
 func (h *SchemaHandler) RegenerateShareToken(w http.ResponseWriter, r *http.Request) {
-	userID, ok := middleware.GetUserID(r.Context())
+	schema, ok := h.loadOwned(w, r)
 	if !ok {
-		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 		return
 	}
-
-	idStr := chi.URLParam(r, "id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, `{"error":"invalid schema id"}`, http.StatusBadRequest)
-		return
-	}
-
-	schema, err := h.schemaRepo.FindByID(id)
-	if err != nil {
-		http.Error(w, `{"error":"failed to fetch schema"}`, http.StatusInternalServerError)
-		return
-	}
-	if schema == nil {
-		http.Error(w, `{"error":"schema not found"}`, http.StatusNotFound)
-		return
-	}
-
-	if schema.UserID != userID {
-		http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
+	if schema.ShareAccess == model.ShareNone {
+		writeError(w, http.StatusBadRequest, "sharing is disabled")
 		return
 	}
 
 	schema.ShareToken = generateShareToken()
 
 	if err := h.schemaRepo.Update(schema); err != nil {
-		http.Error(w, `{"error":"failed to update schema"}`, http.StatusInternalServerError)
+		log.Printf("regenerate share token: %v", err)
+		writeError(w, http.StatusInternalServerError, "failed to update schema")
 		return
 	}
 
-	response := ShareResponse{
-		ShareToken:  schema.ShareToken,
-		ShareAccess: schema.ShareAccess,
-		ShareURL:    "/shared/" + schema.ShareToken,
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
+	writeJSON(w, http.StatusOK, shareResponse(schema))
 }
 
 func (h *SchemaHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	userID, ok := middleware.GetUserID(r.Context())
 	if !ok {
-		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
-	idStr := chi.URLParam(r, "id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, `{"error":"invalid schema id"}`, http.StatusBadRequest)
+	id, ok := idParam(w, r)
+	if !ok {
 		return
 	}
 
 	if err := h.schemaRepo.Delete(id, userID); err != nil {
-		http.Error(w, `{"error":"schema not found or unauthorized"}`, http.StatusNotFound)
+		writeError(w, http.StatusNotFound, "schema not found")
 		return
 	}
 

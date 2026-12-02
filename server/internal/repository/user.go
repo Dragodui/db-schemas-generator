@@ -124,9 +124,11 @@ func (r *userRepo) UpdatePassword(userID int, newHash string) error {
 
 func (r *userRepo) Delete(id int) error {
 	res := r.db.Delete(&model.User{}, id)
+	if res.Error != nil {
+		return res.Error
+	}
 	if res.RowsAffected == 0 {
 		return errors.New("user not found")
 	}
-
-	return res.Error
+	return nil
 }

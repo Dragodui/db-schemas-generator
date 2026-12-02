@@ -1,187 +1,145 @@
-"use client"
+'use client';
 
-import { useState, useEffect } from 'react';
+import { useEffect, useState } from 'react';
+import { Check, Copy, Edit3, Eye, Link as LinkIcon, Lock, RefreshCw } from 'lucide-react';
 import { Button } from './ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogDescription,
-} from './ui/dialog';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from './ui/select';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { Input } from './ui/input';
-import { api, Schema, ShareResponse } from '@/lib/api';
-import { Copy, RefreshCw, Link, Eye, Edit3, Lock, Check } from 'lucide-react';
+import { Switch } from './ui/switch';
+import { api, Schema, ShareAccess } from '@/lib/api';
 
 interface ShareDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   schema: Schema | null;
-  onUpdate?: () => void;
+  /** Called with the fields that changed on the server. */
+  onUpdate?: (changes: Partial<Schema>) => void;
 }
 
 export function ShareDialog({ open, onOpenChange, schema, onUpdate }: ShareDialogProps) {
-  const [shareAccess, setShareAccess] = useState<'none' | 'view' | 'edit'>('none');
-  const [shareToken, setShareToken] = useState<string>('');
+  const [access, setAccess] = useState<ShareAccess>('none');
+  const [token, setToken] = useState('');
+  const [isPublic, setIsPublic] = useState(false);
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [error, setError] = useState('');
 
   useEffect(() => {
-    if (schema) {
-      setShareAccess(schema.share_access || 'none');
-      setShareToken(schema.share_token || '');
+    if (open && schema) {
+      setAccess(schema.share_access || 'none');
+      setToken(schema.share_token || '');
+      setIsPublic(schema.is_public);
+      setError('');
     }
-  }, [schema]);
+  }, [open, schema]);
 
-  const shareUrl = shareToken
-    ? `${window.location.origin}/shared/${shareToken}`
-    : '';
+  const shareUrl = token && typeof window !== 'undefined' ? `${window.location.origin}/shared/${token}` : '';
 
-  const handleAccessChange = async (access: 'none' | 'view' | 'edit') => {
-    if (!schema) return;
-
+  const run = async (fn: () => Promise<void>) => {
     setLoading(true);
+    setError('');
     try {
-      const result = await api.updateShareSettings(schema.id, access);
-      setShareAccess(access);
-      setShareToken(result.share_token || '');
-      onUpdate?.();
+      await fn();
     } catch (err) {
-      console.error('Failed to update share settings', err);
+      setError(err instanceof Error ? err.message : 'Request failed');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleRegenerateToken = async () => {
-    if (!schema) return;
+  const changeAccess = (next: ShareAccess) =>
+    run(async () => {
+      if (!schema) return;
+      const result = await api.updateShareSettings(schema.id, next);
+      setAccess(result.share_access);
+      setToken(result.share_token || '');
+      onUpdate?.({ share_access: result.share_access, share_token: result.share_token || undefined });
+    });
 
-    setLoading(true);
-    try {
+  const regenerate = () =>
+    run(async () => {
+      if (!schema) return;
       const result = await api.regenerateShareToken(schema.id);
-      setShareToken(result.share_token);
-      onUpdate?.();
-    } catch (err) {
-      console.error('Failed to regenerate token', err);
-    } finally {
-      setLoading(false);
-    }
-  };
+      setToken(result.share_token);
+      onUpdate?.({ share_token: result.share_token });
+    });
 
-  const copyToClipboard = async () => {
+  const togglePublic = (next: boolean) =>
+    run(async () => {
+      if (!schema) return;
+      const updated = await api.updateSchema(schema.id, { is_public: next });
+      setIsPublic(updated.is_public);
+      onUpdate?.({ is_public: updated.is_public });
+    });
+
+  const copy = async () => {
     if (!shareUrl) return;
-    await navigator.clipboard.writeText(shareUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setError('Could not copy to clipboard');
+    }
   };
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[450px]">
+      <DialogContent className="sm:max-w-[460px]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Link className="h-5 w-5" />
-            Share Schema
+            <LinkIcon className="h-5 w-5" />
+            Share schema
           </DialogTitle>
-          <DialogDescription>
-            Share &quot;{schema?.name}&quot; with others via link
-          </DialogDescription>
+          <DialogDescription>Share &quot;{schema?.name}&quot; via link</DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-4 py-4">
-          {/* Access Level Selector */}
+        <div className="space-y-4">
           <div className="space-y-2">
-            <label className="text-sm font-medium">Access Level</label>
-            <Select
-              value={shareAccess}
-              onValueChange={(v) => handleAccessChange(v as typeof shareAccess)}
-              disabled={loading}
-            >
-              <SelectTrigger>
+            <label className="text-sm font-medium">Link access</label>
+            <Select value={access} onValueChange={(v) => changeAccess(v as ShareAccess)} disabled={loading}>
+              <SelectTrigger className="w-full">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="none">
-                  <div className="flex items-center gap-2">
-                    <Lock className="h-4 w-4" />
-                    <div>
-                      <div className="font-medium">Private</div>
-                      <div className="text-xs text-muted-foreground">Only you can access</div>
-                    </div>
-                  </div>
+                  <span className="flex items-center gap-2"><Lock className="h-4 w-4" /> Off: only you</span>
                 </SelectItem>
                 <SelectItem value="view">
-                  <div className="flex items-center gap-2">
-                    <Eye className="h-4 w-4" />
-                    <div>
-                      <div className="font-medium">View Only</div>
-                      <div className="text-xs text-muted-foreground">Anyone with link can view</div>
-                    </div>
-                  </div>
+                  <span className="flex items-center gap-2"><Eye className="h-4 w-4" /> Anyone with the link can view</span>
                 </SelectItem>
                 <SelectItem value="edit">
-                  <div className="flex items-center gap-2">
-                    <Edit3 className="h-4 w-4" />
-                    <div>
-                      <div className="font-medium">Can Edit</div>
-                      <div className="text-xs text-muted-foreground">Anyone with link can edit</div>
-                    </div>
-                  </div>
+                  <span className="flex items-center gap-2"><Edit3 className="h-4 w-4" /> Anyone with the link can edit</span>
                 </SelectItem>
               </SelectContent>
             </Select>
           </div>
 
-          {/* Share Link */}
-          {shareAccess !== 'none' && shareToken && (
+          {access !== 'none' && token && (
             <div className="space-y-2">
-              <label className="text-sm font-medium">Share Link</label>
               <div className="flex gap-2">
-                <Input
-                  value={shareUrl}
-                  readOnly
-                  className="text-xs font-mono"
-                />
-                <Button
-                  variant="outline"
-                  size="icon"
-                  onClick={copyToClipboard}
-                  title="Copy link"
-                >
+                <Input value={shareUrl} readOnly className="font-mono text-xs" onFocus={(e) => e.target.select()} />
+                <Button variant="outline" size="icon" onClick={copy} title="Copy link">
                   {copied ? <Check className="h-4 w-4 text-green-500" /> : <Copy className="h-4 w-4" />}
                 </Button>
               </div>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={handleRegenerateToken}
-                disabled={loading}
-                className="text-xs"
-              >
-                <RefreshCw className="h-3 w-3 mr-1" />
-                Generate new link
+              <Button variant="ghost" size="sm" onClick={regenerate} disabled={loading} className="text-xs">
+                <RefreshCw className="mr-1 h-3 w-3" />
+                New link (old one stops working)
               </Button>
-              <p className="text-xs text-muted-foreground">
-                Generating a new link will invalidate the old one
-              </p>
             </div>
           )}
 
-          {shareAccess === 'none' && (
-            <div className="p-4 bg-muted rounded-lg text-center">
-              <Lock className="h-8 w-8 mx-auto text-muted-foreground mb-2" />
-              <p className="text-sm text-muted-foreground">
-                This schema is private. Change access level to share it.
-              </p>
-            </div>
-          )}
+          <label className="flex items-center justify-between gap-3 rounded-lg border p-3">
+            <span>
+              <span className="block text-sm font-medium">List in Explore</span>
+              <span className="block text-xs text-muted-foreground">Anyone can find and view this schema</span>
+            </span>
+            <Switch checked={isPublic} onCheckedChange={togglePublic} disabled={loading} />
+          </label>
+
+          {error && <p className="text-sm text-red-500">{error}</p>}
         </div>
       </DialogContent>
     </Dialog>
